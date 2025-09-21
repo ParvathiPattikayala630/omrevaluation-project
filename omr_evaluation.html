@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Automated OMR Evaluation</title>
+  <script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background:skyblue;
+      color: #fff;
+      text-align: center;
+      padding: 20px;
+    }
+    .container {
+      background: rgba(255,255,255,0.1);
+      padding: 20px;
+      border-radius: 15px;
+      backdrop-filter: blur(10px);
+      max-width: 900px;
+      margin: auto;
+    }
+    input[type=file] { margin: 10px; }
+    button {
+      background: #ff3e6c; border: none; padding: 10px 20px;
+      color: white; font-weight: bold; border-radius: 10px;
+      cursor: pointer; margin-top: 10px;
+    }
+    button:hover { background: #ff1e58; }
+    canvas { margin-top: 20px; max-width: 100%; border-radius: 10px; border: 3px solid #fff; }
+    table {
+      width: 100%; margin-top: 20px; border-collapse: collapse;
+    }
+    th, td {
+      padding: 10px; border: 1px solid #fff; text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>OMR Evaluation System</h1>
+
+    <h3>Step 1: Upload Answer Key (CSV format: Q,AnswerIndex)</h3>
+    <input type="file" id="keyFile" accept=".csv">
+
+    <h3>Step 2: Upload OMR Sheet Image</h3>
+    <input type="file" id="omrFile" accept="image/*"><br>
+
+    <button onclick="processOMR()">Evaluate</button>
+
+    <canvas id="canvas"></canvas>
+    <div id="result"></div>
+  </div>
+
+  <script>
+    let answerKey = {};
+
+    // Load CSV Answer Key
+    document.getElementById("keyFile").addEventListener("change", function(event) {
+      let file = event.target.files[0];
+      if (!file) return;
+      let reader = new FileReader();
+      reader.onload = function(e) {
+        let lines = e.target.result.split("\n");
+        lines.forEach(line => {
+          let parts = line.split(",");
+          if (parts.length >= 2) {
+            let q = parseInt(parts[0].trim());
+            let ans = parseInt(parts[1].trim());
+            if (!isNaN(q) && !isNaN(ans)) answerKey[q] = ans;
+          }
+        });
+        alert("Answer Key Loaded: " + JSON.stringify(answerKey));
+      };
+      reader.readAsText(file);
+    });
+
+    function processOMR() {
+      let input = document.getElementById("omrFile").files[0];
+      if (!input) {
+        alert("Please upload an OMR sheet!");
+        return;
+      }
+      if (Object.keys(answerKey).length === 0) {
+        alert("Please upload an Answer Key file first!");
+        return;
+      }
+
+      let img = new Image();
+      img.onload = function () {
+        let canvas = document.getElementById("canvas");
+        let ctx = canvas.getContext("2d");
+        canvas.width = img.width;
+        canvas.height = img.height;
+        ctx.drawImage(img, 0, 0);
+
+        // Convert to OpenCV Mat
+        let src = cv.imread(canvas);
+        let gray = new cv.Mat();
+        cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+
+        let blur = new cv.Mat();
+        cv.GaussianBlur(gray, blur, new cv.Size(5,5), 0);
+
+        let thresh = new cv.Mat();
+        cv.adaptiveThreshold(blur, thresh, 255, cv.ADAPTIVE_THRESH_MEAN_C,
+                             cv.THRESH_BINARY_INV, 15, 10);
+
+        // Find contours
+        let contours = new cv.MatVector();
+        let hierarchy = new cv.Mat();
+        cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+        let bubbles = [];
+        for (let i = 0; i < contours.size(); i++) {
+          let rect = cv.boundingRect(contours.get(i));
+          let aspect = rect.width / rect.height;
+          if (rect.width > 20 && rect.width < 50 && rect.height > 20 && rect.height < 50 && aspect > 0.8 && aspect < 1.2) {
+            bubbles.push(rect);
+          }
+        }
+
+        // Sort bubbles top-to-bottom, then left-to-right
+        bubbles.sort((a, b) => (a.y - b.y) || (a.x - b.x));
+
+        // Group bubbles per 5 (assuming 5 options per question)
+        let questions = [];
+        for (let i = 0; i < bubbles.length; i += 5) {
+          questions.push(bubbles.slice(i, i + 5));
+        }
+
+        let score = 0;
+        let results = [];
+
+        questions.forEach((qBubbles, qIdx) => {
+          let maxFill = -1, selected = -1;
+
+          qBubbles.forEach((b, i) => {
+            let roi = thresh.roi(new cv.Rect(b.x, b.y, b.width, b.height));
+            let nonZero = cv.countNonZero(roi);
+            if (nonZero > maxFill) {
+              maxFill = nonZero;
+              selected = i;
+            }
+            roi.delete();
+          });
+
+          let correct = answerKey[qIdx] ?? -1;
+          let isCorrect = (selected === correct);
+
+          if (isCorrect) score++;
+
+          // Draw result on canvas
+          let color = isCorrect ? new cv.Scalar(0, 255, 0, 255) : new cv.Scalar(255, 0, 0, 255);
+          cv.rectangle(src, new cv.Point(qBubbles[selected].x, qBubbles[selected].y),
+                            new cv.Point(qBubbles[selected].x + qBubbles[selected].width,
+                                         qBubbles[selected].y + qBubbles[selected].height),
+                            color, 2);
+
+          results.push({Q: qIdx+1, Selected: selected, Correct: correct, Status: isCorrect ? "✔" : "✘"});
+        });
+
+        cv.imshow("canvas", src);
+
+        // Show results table
+        let html = `<h2>Score: ${score} / ${Object.keys(answerKey).length}</h2>
+        <table><tr><th>Q#</th><th>Selected</th><th>Correct</th><th>Status</th></tr>`;
+        results.forEach(r => {
+          html += `<tr><td>${r.Q}</td><td>${r.Selected}</td><td>${r.Correct}</td><td>${r.Status}</td></tr>`;
+        });
+        html += "</table>";
+        document.getElementById("result").innerHTML = html;
+
+        // Cleanup
+        src.delete(); gray.delete(); blur.delete(); thresh.delete();
+        contours.delete(); hierarchy.delete();
+      };
+      img.src = URL.createObjectURL(input);
+    }
+  </script>
+</body>
+</html>
